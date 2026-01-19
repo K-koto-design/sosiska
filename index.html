@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Messenger PWA</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        :root { --sat: env(safe-area-inset-top); --sab: env(safe-area-inset-bottom); }
+        body { background-color: #09090b; color: white; -webkit-tap-highlight-color: transparent; }
+        .safe-top { padding-top: var(--sat); }
+        .safe-bottom { padding-bottom: var(--sab); }
+        ::-webkit-scrollbar { width: 0px; }
+        .message-in { animation: slideIn 0.2s ease-out; }
+        @keyframes slideIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+
+        /* Стили для кнопки записи ГС */
+        .record-button {
+            transition: all 0.2s ease-in-out;
+        }
+        .record-button.recording {
+            background-color: #ef4444; /* Красный во время записи */
+            transform: scale(1.1);
+        }
+    </style>
+</head>
+<body class="antialiased font-sans">
+
+    <div id="app" class="flex flex-col h-screen max-w-md mx-auto border-x border-zinc-800 bg-zinc-950">
+        
+        <header class="safe-top bg-zinc-900/90 border-b border-zinc-800 sticky top-0 z-50 p-4 flex justify-between items-center">
+            <div class="flex items-center gap-3">
+                <div id="user-avatar" class="w-10 h-10 rounded-full bg-blue-600 flex items-center justify-center font-bold text-lg">?</div>
+                <div>
+                    <h1 id="user-display-name" class="font-bold text-sm flex items-center gap-1">Загрузка...</h1>
+                    <span id="user-status" class="text-[10px] text-zinc-500 uppercase tracking-widest">оффлайн</span>
+                </div>
+            </div>
+            <div class="flex gap-3 text-zinc-400">
+                <i data-lucide="search" class="w-5 h-5"></i>
+                <i data-lucide="more-vertical" class="w-5 h-5"></i>
+            </div>
+        </header>
+
+        <main id="chat-box" class="flex-1 overflow-y-auto p-4 space-y-4 flex flex-col">
+            <div class="text-center text-zinc-600 text-xs my-4">Начните общение</div>
+        </main>
+
+        <footer class="safe-bottom p-3 bg-zinc-900 border-t border-zinc-800">
+            <div id="typing-indicator" class="text-[10px] text-blue-400 h-4 ml-4 mb-1 italic hidden">печать...</div>
+            <div class="flex items-end gap-2 bg-zinc-800 rounded-2xl p-2">
+                <button class="p-2 text-zinc-400"><i data-lucide="paperclip" class="w-5 h-5"></i></button>
+                <textarea id="msg-input" rows="1" class="flex-1 bg-transparent border-none focus:ring-0 text-sm py-2 resize-none outline-none" placeholder="Сообщение..."></textarea>
+                
+                <button id="record-btn" class="record-button bg-zinc-700 text-white p-2 rounded-xl hover:bg-zinc-600 transition">
+                    <i data-lucide="mic" class="w-5 h-5"></i>
+                </button>
+                <button id="send-btn" class="bg-blue-600 text-white p-2 rounded-xl hover:bg-blue-500 transition hidden">
+                    <i data-lucide="send" class="w-5 h-5"></i>
+                </button>
+            </div>
+        </footer>
+    </div>
+
+    <script>
+        // Инициализация иконок
+        lucide.createIcons();
+
+        // Конфигурация
+        const socket = io('https://your-backend-url.com'); // Замени на свой URL!
+        const chatBox = document.getElementById('chat-box');
+        const msgInput = document.getElementById('msg-input');
+        const sendBtn = document.getElementById('send-btn');
+        const recordBtn = document.getElementById('record-btn');
+        const typingIndicator = document.getElementById('typing-indicator');
+
+        // Мок-данные текущего пользователя (в реальности берется из Auth)
+        const currentUser = {
+            username: '@user_id',
+            name: 'Алексей',
+            isPremium: true
+        };
+
+        // Логика записи голосовых сообщений
+        let mediaRecorder;
+        let audioChunks = [];
+        let isRecording = false;
+
+        // Отрисовка шапки
+        document.getElementById('user-display-name').innerHTML = `
+            ${currentUser.name} 
+            ${currentUser.isPremium ? '<span class="text-blue-400">⭐</span>' : ''}
+        `;
+        document.getElementById('user-avatar').innerText = currentUser.name[0];
+
+        // Функция рендера сообщения (обновлена для ГС)
+        function renderMessage(data, isMine) {
+            const div = document.createElement('div');
+            div.className = `flex ${isMine ? 'justify-end' : 'justify-start'} message-in`;
+            
+            let content;
+            if (data.type === 'text') {
+                content = `<p class="text-sm leading-relaxed">${data.text}</p>`;
+            } else if (data.type === 'voice') {
+                content = `
+                    <div class="flex items-center gap-2">
+                        <button class="play-voice-btn bg-blue-500 rounded-full p-1 text-white">
+                            <i data-lucide="play" class="w-4 h-4"></i>
+                        </button>
+                        <audio src="${data.audioUrl}" preload="none" class="hidden"></audio>
+                        <span class="text-xs">Голосовое сообщение</span>
+                    </div>
+                `;
+            }
+
+            div.innerHTML = `
+                <div class="${isMine ? 'bg-blue-600 rounded-tr-none' : 'bg-zinc-800 rounded-tl-none'} p-3 rounded-2xl max-w-[85%] shadow-lg">
+                    ${content}
+                    <div class="flex justify-end mt-1">
+                        <span class="text-[9px] text-zinc-300 opacity-70">${new Date().toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</span>
+                    </div>
+                </div>
+            `;
+            chatBox.appendChild(div);
+            lucide.createIcons(); // Переинициализация иконок для новых элементов
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        // Логика отправки текстового сообщения
+        function sendTextMessage() {
+            const text = msgInput.value.trim();
+            if (!text) return;
+
+            const msgData = {
+                from: currentUser.username,
+                text: text,
+                type: 'text',
+                timestamp: Date.now()
+            };
+
+            socket.emit('message', msgData); // Отправка на сервер
+            renderMessage(msgData, true); // Локальное отображение
+            msgInput.value = '';
+            msgInput.style.height = 'auto';
+            
+            // Скрыть кнопку отправки и показать микрофон
+            sendBtn.classList.add('hidden');
+            recordBtn.classList.remove('hidden');
+        }
+
+        // Логика записи и отправки ГС
+        recordBtn.addEventListener('mousedown', async () => {
+            if (!isRecording) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    mediaRecorder = new MediaRecorder(stream);
+                    audioChunks = [];
+
+                    mediaRecorder.ondataavailable = (event) => {
+                        audioChunks.push(event.data);
+                    };
+
+                    mediaRecorder.onstop = () => {
+                        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                        const audioUrl = URL.createObjectURL(audioBlob);
+
+                        // В реальном проекте, audioBlob отправляется на сервер для загрузки
+                        // На сервере он сохраняется и возвращается URL.
+                        // Для демо мы используем локальный URL.
+                        const msgData = {
+                            from: currentUser.username,
+                            audioUrl: audioUrl, // Здесь будет URL от сервера
+                            type: 'voice',
+                            timestamp: Date.now()
+                        };
+                        socket.emit('message', msgData); // Отправка на сервер
+                        renderMessage(msgData, true); // Локальное отображение
+                        
+                        // Очищаем и восстанавливаем состояние
+                        stream.getTracks().forEach(track => track.stop());
+                        recordBtn.classList.remove('recording');
+                        isRecording = false;
+                    };
+
+                    mediaRecorder.start();
+                    isRecording = true;
+                    recordBtn.classList.add('recording');
+                    recordBtn.innerHTML = '<i data-lucide="square" class="w-5 h-5"></i>'; // Иконка стоп
+                    lucide.createIcons();
+                } catch (err) {
+                    console.error('Не удалось получить доступ к микрофону:', err);
+                    alert('Для записи голосовых сообщений разрешите доступ к микрофону.');
+                }
+            }
+        });
+
+        recordBtn.addEventListener('mouseup', () => {
+            if (isRecording) {
+                mediaRecorder.stop();
+                recordBtn.innerHTML = '<i data-lucide="mic" class="w-5 h-5"></i>'; // Иконка микрофона
+                lucide.createIcons();
+            }
+        });
+
+        // Отправка текстового сообщения
+        sendBtn.addEventListener('click', sendTextMessage);
+        
+        msgInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendTextMessage();
+            }
+        });
+
+        // Обновление состояния кнопки отправки/микрофона
+        msgInput.addEventListener('input', () => {
+            socket.emit('typing', { username: currentUser.username });
+            msgInput.style.height = 'auto';
+            msgInput.style.height = msgInput.scrollHeight + 'px';
+
+            if (msgInput.value.trim().length > 0) {
+                sendBtn.classList.remove('hidden');
+                recordBtn.classList.add('hidden');
+            } else {
+                sendBtn.classList.add('hidden');
+                recordBtn.classList.remove('hidden');
+            }
+        });
+
+        // Слушаем сообщения с сервера
+        socket.on('new_message', (data) => {
+            renderMessage(data, false);
+        });
+
+        // Индикатор печати
+        socket.on('display_typing', (data) => {
+            typingIndicator.classList.remove('hidden');
+            setTimeout(() => typingIndicator.classList.add('hidden'), 2000);
+        });
+
+        // Логика проигрывания голосовых сообщений
+        chatBox.addEventListener('click', (e) => {
+            if (e.target.closest('.play-voice-btn')) {
+                const button = e.target.closest('.play-voice-btn');
+                const audio = button.nextElementSibling; // <audio> элемент
+                if (audio.paused) {
+                    audio.play();
+                    button.innerHTML = '<i data-lucide="pause" class="w-4 h-4"></i>';
+                } else {
+                    audio.pause();
+                    button.innerHTML = '<i data-lucide="play" class="w-4 h-4"></i>';
+                }
+                lucide.createIcons();
+
+                audio.onended = () => {
+                    button.innerHTML = '<i data-lucide="play" class="w-4 h-4"></i>';
+                    lucide.createIcons();
+                };
+            }
+        });
+
+    </script>
+</body>
+</html>
